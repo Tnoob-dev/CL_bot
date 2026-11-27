@@ -28,12 +28,3 @@ def create_subtitles_dl_path(user_id: int):
 
     logger.info("Carpeta de busqueda de subtitulos para el usuario %s creada", user_id)
     return True
-
-
-# custpom path
-def create_custom_path(path: str):
-    custom_path = Path(path)
-    if not custom_path.exists():
-        custom_path.mkdir()
-
-    logger.info("Carpeta custom %s creada", path)

@@ -12,8 +12,22 @@ from utils.functions import check_user_in_channel
 logger = logging.getLogger(__name__)
 
 class SrtUser:
+    # Tope de clientes guardados: al superarlo se descarta el mas antiguo.
+    MAX_CLIENTS = 1_000
+
     def __init__(self):
         self.user_srt = {}
+        # Cliente de OpenSubtitles de la ultima busqueda de cada usuario
+        self.user_clients = {}
+
+    def set_client(self, user_id: int | str, os_client) -> None:
+        """Guarda el cliente del usuario como el mas reciente."""
+        key = str(user_id)
+        self.user_clients.pop(key, None)
+        self.user_clients[key] = os_client
+
+        while len(self.user_clients) > self.MAX_CLIENTS:
+            self.user_clients.pop(next(iter(self.user_clients)))
 
 srt_state = SrtUser()
 

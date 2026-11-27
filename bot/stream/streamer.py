@@ -13,7 +13,7 @@ from .file_properties import FileInfo, get_file_info_by_id
 from .prefetch import global_prefetch_manager
 from .tg_download import FileReferenceExpiredError, fetch_chunk
 
-logger = logging.getLogger("visuales_bot")
+logger = logging.getLogger(__name__)
 
 
 def _build_location(file_id: FileId):

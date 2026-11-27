@@ -5,7 +5,7 @@ from pyrogram.client import Client
 from pyrogram.filters import command, private
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from stream.config import StreamConfig
-from stream.file_properties import get_file_info_by_id, get_short_hash, pack_file
+from stream.file_properties import build_token, get_file_info_by_id
 from utils.db_reqs import is_premium_active
 from utils.functions import check_administration
 
@@ -63,22 +63,16 @@ async def stream_handler(client: Client, message: Message):
                 "MessageID del archivo a stremear despues de crear hash: %s", str(file_info.message_id)
             )
 
-            # hash y link
-            full_hash = pack_file(
-                file_info.file_name,
-                file_info.file_size,
-                file_info.mime_type,
-                file_info.message_id,
-            )
+            # Token firmado (HMAC) y, si STREAM_TOKEN_TTL > 0, caducidad.
+            file_hash, expires_at = build_token(file_info)
+            query = f"hash={file_hash}"
+            if expires_at is not None:
+                query += f"&exp={expires_at}"
 
-            logger.info("Full hash: %s", full_hash)
-            logger.info("Short Hash: %s", get_short_hash(full_hash))
-
-            file_hash = get_short_hash(full_hash)
-            stream_link = f"{StreamConfig.URL}stream/{forwarded.id}?hash={file_hash}"
+            stream_link = f"{StreamConfig.URL}stream/{forwarded.id}?{query}"
 
             # enlace
-            watch_link = f"{StreamConfig.URL}watch/{forwarded.id}?hash={file_hash}"
+            watch_link = f"{StreamConfig.URL}watch/{forwarded.id}?{query}"
 
             text = f"🎬 <b>{file_info.file_name}</b>\n"
             text += f"<code>{file_info.file_size / 1024 / 1024:.1f} MB</code>"
@@ -91,8 +85,6 @@ async def stream_handler(client: Client, message: Message):
             await status_msg.delete()
             await message.reply(text, reply_markup=InlineKeyboardMarkup(buttons))
 
-            print(f"Stream link generado: {stream_link} (msg_id={forwarded.id})")
-
         except Exception:
             logger.exception("Error generando stream link")
             await message.reply(
@@ -103,11 +95,6 @@ async def stream_handler(client: Client, message: Message):
         await message.reply(
             "Usted no ha adquirido un plan VIP aun, para hacerlo use el comando /vip"
         )
-
-
-async def stream_media_handler(client: Client, message: Message):
-    """Handler para archivos enviados directamente al bot (sin /stream)."""
-    await stream_handler(client, message)
 
 
 def _has_media(message: Message) -> bool:

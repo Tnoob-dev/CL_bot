@@ -8,8 +8,6 @@ import time
 import urllib.request
 import logging
 
-from contextlib import suppress
-
 logger = logging.getLogger(__name__)
 
 
@@ -36,8 +34,8 @@ class CloudflareTunnel:
             )
             
         except (subprocess.CalledProcessError, FileNotFoundError):
-            suppress(subprocess.CalledProcessError)
-            suppress(FileNotFoundError)
+            # No hay cloudflared en PATH: se descarga abajo.
+            pass
         else:
             return "cloudflared"
         os.makedirs(os.path.dirname(local_bin), exist_ok=True)

@@ -1,4 +1,5 @@
 import logging
+import os
 
 from entry.entry import bot
 from pyrogram.client import Client
@@ -40,7 +41,7 @@ async def get_orders(client: Client, message: Message):
                 "Segun tu peticion encontre esto", reply_markup=keyboard
             )
         else:
-            mes = await message.reply(
+            await message.reply(
                 "✅Orden Reenviada al canal de pedidos✅",
                 reply_markup=InlineKeyboardMarkup(
                     [
@@ -53,19 +54,23 @@ async def get_orders(client: Client, message: Message):
                 ),
             )
 
+            orders_chat = os.getenv("ORDERS_ID") or "CinemaOrders"
+
             await client.send_message(
-                chat_id="CinemaOrders",
+                chat_id=orders_chat,
                 text=f"🎟Nueva solicitud:\n\n📩**Pedido**: <code>{user_message}</code>\n👤**Usuario**: {message.from_user.mention} (__{user_id}__)\n🔗**Link**: {message.link}",
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [
                             InlineKeyboardButton(
                                 "🫡Orden Lista🫡",
-                                callback_data=f"order_ready_{mes.reply_to_message_id}",
-                            ),  # reply_to_message_id is deprecated, investigate about reply_parameters
+                                # chat + id del pedido: el admin puede responder
+                                # en el chat correcto aunque no sea GROUP_ID
+                                callback_data=f"order_ready_{message.chat.id}_{message.id}",
+                            ),
                             InlineKeyboardButton(
                                 "❌No encontrado❌",
-                                callback_data=f"order_404_{mes.reply_to_message_id}",
+                                callback_data=f"order_404_{message.chat.id}_{message.id}",
                             ),
                         ]
                     ]

@@ -1,7 +1,9 @@
 import hashlib
+import hmac
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 
 from pyrogram import Client
@@ -118,17 +120,76 @@ async def get_file_info_by_id(
     return get_file_info(message)
 
 
-def pack_file(file_name: str, file_size: int, mime_type: str, message_id: int) -> str:
-    """Genera un hash MD5 a partir de las propiedades del archivo."""
-    hasher = hashlib.md5()
-    for field in [file_name, str(file_size), mime_type, str(message_id)]:
-        hasher.update(field.encode(encoding="utf-8"))
+def pack_file(
+    file_name: str,
+    file_size: int,
+    mime_type: str,
+    message_id: int,
+    expires_at: int | None = None,
+) -> str:
+    """Firma las propiedades del archivo con HMAC-SHA256 y STREAM_SECRET.
 
-    logger.info("Creado: %s", hasher.hexdigest())
+    Si `expires_at` no es None se firma tambien la caducidad, de modo que un
+    token no se pueda reutilizar con otra fecha. El resultado es el token que
+    autoriza la descarga, por eso no se loguea.
+    """
+    payload = "\0".join([file_name, str(file_size), mime_type, str(message_id)])
 
-    return hasher.hexdigest()
+    if expires_at is not None:
+        payload = f"{payload}\0{expires_at}"
+
+    return hmac.new(
+        StreamConfig.SECRET.encode(encoding="utf-8"),
+        payload.encode(encoding="utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def get_short_hash(full_hash: str) -> str:
     """Retorna los primeros N caracteres del hash."""
     return full_hash[: StreamConfig.HASH_LENGTH]
+
+
+def build_token(file_info: FileInfo) -> tuple[str, int | None]:
+    """Devuelve (token, caducidad) para un archivo.
+
+    Con `STREAM_TOKEN_TTL` a 0 el token no caduca (compatibilidad con enlaces
+    antiguos); con un valor > 0 caduca a esa cantidad de segundos.
+    """
+    expires_at = None
+
+    if StreamConfig.TOKEN_TTL > 0:
+        expires_at = int(time.time()) + StreamConfig.TOKEN_TTL
+
+    full_hash = pack_file(
+        file_info.file_name,
+        file_info.file_size,
+        file_info.mime_type,
+        file_info.message_id,
+        expires_at=expires_at,
+    )
+
+    return get_short_hash(full_hash), expires_at
+
+
+def verify_token(file_info: FileInfo, token: str | None, expires_at: int | None) -> bool:
+    """Valida el token de un enlace, incluida su caducidad."""
+    if not token:
+        return False
+
+    if StreamConfig.TOKEN_TTL > 0 and (
+        expires_at is None or expires_at < int(time.time())
+    ):
+        return False
+
+    expected = get_short_hash(
+        pack_file(
+            file_info.file_name,
+            file_info.file_size,
+            file_info.mime_type,
+            file_info.message_id,
+            expires_at=expires_at,
+        )
+    )
+
+    return hmac.compare_digest(expected, token)

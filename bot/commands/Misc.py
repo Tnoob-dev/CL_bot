@@ -13,13 +13,41 @@ from pyrogram.errors import (
 )
 from pyrogram.filters import command, group, private
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
-from utils.db_reqs import get_top_users, get_user, get_user_counts, update_user_admin, update_user_premium
+from utils.db_reqs import (
+    get_all_users,
+    get_top_users,
+    get_user_counts,
+    update_user_admin,
+    update_user_premium,
+)
 from utils.functions import (
     check_administration,
     check_user_in_channel,
     gen_ids,
     register_movie,
 )
+
+# Priority worker for admin tasks
+admin_queue = asyncio.Queue()
+
+_admin_worker_task: asyncio.Task | None = None
+
+async def admin_worker():
+    while True:
+        task = await admin_queue.get()
+        try:
+            await task()
+        finally:
+            admin_queue.task_done()
+
+def start_admin_worker() -> None:
+    """Arranca el worker de tareas admin dentro de un loop ya en ejecucion.
+
+    No se puede llamar asyncio.create_task() a nivel de modulo: al importar
+    (antes de asyncio.run) no hay loop corriendo y lanza RuntimeError.
+    """
+    global _admin_worker_task
+    _admin_worker_task = asyncio.create_task(admin_worker())
 
 # Logger
 logger = logging.getLogger(__name__)
@@ -57,6 +85,13 @@ Estos son los comandos disponibles:
 @bot.on_message(command("donate", prefixes=["/"]) & private)
 async def donations(client: Client, message: Message):
 
+    # Wallet_BEP es el nombre antiguo documentado; WALLET_BEP el del codigo.
+    wallet_bep = (
+        os.getenv("WALLET_BEP")
+        or os.getenv("Wallet_BEP")  # noqa: SIM112  # nombre antiguo del README
+        or ""
+    )
+
     my_msg = f"""
 Hola {message.from_user.mention}
 
@@ -73,7 +108,7 @@ Para cubanos en la isla 🇨🇺:
 🎁 Saldo Movil: {os.getenv("MOBILE")}
 
 Para Residentes de otros Países 🌎:
-🎁 Wallet BNB (BEP20): {os.getenv("WALLET_BEP")}
+🎁 Wallet BNB (BEP20): {wallet_bep}
 
 En caso de ser otro tipo de moneda u otro tipo de incentivo,
 puede escribir directamente al DM: @TitiLM10
@@ -86,77 +121,84 @@ puede escribir directamente al DM: @TitiLM10
 
 @bot.on_message(command("advise") & private)
 async def send_admin_message(client: Client, message: Message):
+    async def task():
+        try:
+            owner_id = os.getenv("OWNER_ID")
+            if message.from_user.id == int(owner_id):
+                _, users = await get_all_users()
+                quantity_users = len(users)
+                await message.reply(f"Enviando mensaje {quantity_users} a usuarios")
 
-    try:
-        owner_id = os.getenv("OWNER_ID")
-        if message.from_user.id == int(owner_id):
-            _, users = await get_user(all_the_users=True)
-            quantity_users = len(users)
-            await message.reply(f"Enviando mensaje {quantity_users} a usuarios")
+                blocked_users = 0
+                bots = 0
 
-            blocked_users = 0
-            bots = 0
+                # TitiLM10, Nyan, bot, moskitosantana
+                not_send = [957370219, 1891819663, 8161420181, 715727671]
 
-            # TitiLM10, Nyan, bot, moskitosantana
-            not_send = [957370219, 1891819663, 8161420181, 715727671]
+                for user in users:
+                    if user.id not in not_send:
+                        success = False  # Flag
+                        while not success:
+                            try:
+                                await client.copy_message(
+                                    user.id, message.chat.id, message.reply_to_message.id
+                                )
+                                success = True
+                            except FloodWait as f:
+                                await asyncio.sleep(f.value)
+                            except (
+                                UserIsBlocked,
+                                InputUserDeactivated,
+                                PeerIdInvalid,
+                            ) as e:
+                                logger.warning("No se puede enviar a %s: %s", user.id, e)
+                                blocked_users += 1
+                                success = True
+                            except UserIsBot:
+                                logger.warning(
+                                    "No se puede enviar a %s porque es un bot",
+                                    user.id
+                                )
+                                bots += 1
+                                success = True
 
-            for user in users:
-                if user.id not in not_send:
-                    success = False  # Flag
-                    while not success:
-                        try:
-                            await client.copy_message(
-                                user.id, message.chat.id, message.reply_to_message.id
-                            )
-                            success = True
-                        except FloodWait as f:
-                            await asyncio.sleep(f.value)
-                        except (
-                            UserIsBlocked,
-                            InputUserDeactivated,
-                            PeerIdInvalid,
-                        ) as e:
-                            logger.warning("No se puede enviar a %s: %s", user.id, e)
-                            blocked_users += 1
-                            success = True
-                        except UserIsBot:
-                            logger.warning(
-                                "No se puede enviar a %s porque es un bot",
-                                user.id
-                            )
-                            bots += 1
-                            success = True
+                await message.reply(
+                    f"--Summary--:\n\n👥Total de usuarios registrados: {quantity_users}\n✅Cantidad de usuarios a los que se le envio el mensaje: {quantity_users - blocked_users}\n🚫Cantidad de usuarios que tienen bloqueado al bot: {blocked_users}\n🤖Cantidad de Bots: {bots}"
+                )
+            else:
+                await message.reply("❌No tiene permisos para usar este comando❌")
 
-            await message.reply(
-                f"--Summary--:\n\n👥Total de usuarios registrados: {quantity_users}\n✅Cantidad de usuarios a los que se le envio el mensaje: {quantity_users - blocked_users}\n🚫Cantidad de usuarios que tienen bloqueado al bot: {blocked_users}\n🤖Cantidad de Bots: {bots}"
-            )
-        else:
-            await message.reply("❌No tiene permisos para usar este comando❌")
+        except Exception:
+            logger.exception("Error al enviar mensaje a usuarios")
+            await message.reply("❌ Error interno al enviar mensaje.")
 
-    except Exception:
-        logger.exception("Error al enviar mensaje a usuarios")
+    await admin_queue.put(task)
+    await message.reply("✅ Tarea de administración encolada.")
 
 
 @bot.on_message(command("admin") & private)
 async def ascend_to_admin(client: Client, message: Message):
+    async def task():
+        user_command = message.command
+        user_id = message.from_user.id
+        owner_id = os.getenv("OWNER_ID")
 
-    user_command = message.command
-    user_id = message.from_user.id
-    owner_id = os.getenv("OWNER_ID")
+        try:
+            if user_id == int(owner_id) and len(user_command) == 2:
+                boolean, msg = await update_user_admin(user_command[-1])
 
-    try:
-        if user_id == int(owner_id) and len(user_command) == 2:
-            boolean, msg = await update_user_admin(user_command[-1])
+                if boolean:
+                    logger.info(msg)
+                    await message.reply(f"✅{msg}✅")
+                else:
+                    logger.error(msg)
+                    await message.reply(f"❌{msg}❌")
+        except Exception:
+            logger.exception("Error al ascender como administrador")
+            await message.reply("❌ Error interno. Si el problema persiste, contacta al administrador.")
 
-            if boolean:
-                logger.info(msg)
-                await message.reply(f"✅{msg}✅")
-            else:
-                logger.error(msg)
-                await message.reply(f"❌{msg}❌")
-    except Exception:
-        logger.exception("Error al ascender como administrador")
-        await message.reply("❌ Error interno. Si el problema persiste, contacta al administrador.")
+    await admin_queue.put(task)
+    await message.reply("✅ Tarea de administración encolada.")
 
 
 @bot.on_message(command("premium", prefixes=["/"]) & private)
@@ -185,7 +227,7 @@ async def convert_user_premium(client: Client, message: Message):
             else:
                 logger.error("Error al otorgar premium al usuario %s", user_command[-1])
                 await message.reply(
-                    "Error al otorgar premium al usuario %s", user_command[-1]
+                    f"Error al otorgar premium al usuario {user_command[-1]}"
                 )
 
     except Exception:

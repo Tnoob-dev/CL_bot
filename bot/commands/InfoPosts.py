@@ -56,8 +56,9 @@ async def info_posts(client: Client, message: Message):
                             
                             mediaId = info.get('id')
                             title = info.get('title') if info.get('title') is not None else info.get('name')
-                            date = info.get('release_date').split("-")[0] if info.get('release_date') is not None else info.get('first_air_date').split("-")[0]
-                            kind = "movie" if info.get('media_type').lower() == "movie" else "serie"
+                            raw_date = info.get('release_date') or info.get('first_air_date') or ""
+                            date = raw_date.split("-")[0] or "-"
+                            kind = "movie" if (info.get('media_type') or "").lower() == "movie" else "serie"
                             
                             keyboard.append(
                                 [InlineKeyboardButton(
@@ -77,5 +78,5 @@ async def info_posts(client: Client, message: Message):
                 
                     await message.reply("Nada encontrado")
 
-    except (AttributeError, Exception):
+    except Exception:
         logger.exception("Error al obtener info de los posts")

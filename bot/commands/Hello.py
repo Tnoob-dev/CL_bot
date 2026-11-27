@@ -101,7 +101,7 @@ async def hello(client: Client, message: Message):
                 channel_id = int(os.getenv("CHANNEL_ID"))
                 sent_ids: list[int] = []
 
-                async def copy_one(file_id: str) -> int | None:
+                async def copy_one(file_id: int) -> int | None:
                     """Copy a single file with bounded concurrency and
                     limited FloodWait retries so one bad file cannot block
                     the whole bot."""

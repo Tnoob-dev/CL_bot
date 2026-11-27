@@ -1,7 +1,7 @@
 import asyncio
-import json
 import logging
 import os
+import random
 import re
 import shutil
 
@@ -10,7 +10,7 @@ from typing import BinaryIO
 
 import telegraph.aio as telegraph
 from cachetools import TTLCache
-from db.create_cine_db import Game
+from db.create_cine_db import Movie
 from deep_translator import GoogleTranslator
 from groq import AsyncGroq
 from pyrogram.client import Client
@@ -22,35 +22,111 @@ from pyrogram.types import (
     Message,
     User,
 )
-from stream.config import StreamConfig
-from stream.file_properties import get_file_info, get_short_hash, pack_file
 
 from .db_reqs import get_user, insert
 
 # Logger
 logger = logging.getLogger(__name__)
 
-# check if a path or file exists
-def check_existence(path: Path) -> bool:
-    return not path.exists()
+# Cuanto se cachea la pertenencia al canal. Bajo = menos ventana para que un
+# usuario que se fue siga teniendo acceso; alto = menos llamadas a Telegram.
+_CHANNEL_MEMBER_TTL = int(os.getenv("CHANNEL_MEMBER_CACHE_TTL", "60"))
+
+
+def get_env_admins() -> set[int]:
+    """IDs de administradores definidos en ADMINS (separados por coma)."""
+    raw = os.getenv("ADMINS") or ""
+    admins: set[int] = set()
+
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            admins.add(int(part))
+
+    return admins
+
+
+def is_env_admin(user_id: int) -> bool:
+    return user_id in get_env_admins()
+
+
+def cinema_username() -> str:
+    """Username publico del canal de cine, sin @ ("" si solo hay un ID)."""
+    raw = (os.getenv("CINEMA_USERNAME") or os.getenv("CINEMA_ID") or "").strip()
+    raw = raw.lstrip("@")
+
+    return "" if raw.lstrip("-").isdigit() else raw
+
+
+def cinema_chat_id() -> int | str:
+    """CINEMA_ID listo para usarlo como `chat_id` de Telegram.
+
+    Acepta tanto un id numerico (`-100...`) como un @usuario y devuelve el tipo
+    correcto, para no pasar un str numerico o un int donde va un username.
+    """
+    raw = (os.getenv("CINEMA_ID") or "").strip().lstrip("@")
+
+    if not raw:
+        error_message = (
+            "Falta la variable de entorno CINEMA_ID. "
+            "Definela en bot/core/.env (ver README.md)."
+        )
+        raise RuntimeError(error_message)
+
+    if raw.lstrip("-").isdigit():
+        return int(raw)
+
+    return raw
+
+
+def cinema_url(message_id: int | None = None) -> str:
+    """Enlace publico al canal de cine (o a uno de sus posts).
+
+    CINEMA_ID puede ser un @usuario o un id numerico; los enlaces t.me/...
+    solo funcionan con el usuario, asi que para ids se usa el enlace interno
+    t.me/c/<id> (valido para miembros del canal).
+    """
+    username = cinema_username()
+    suffix = f"/{message_id}" if message_id is not None else ""
+
+    if username:
+        return f"https://t.me/{username}{suffix}"
+
+    internal = (os.getenv("CINEMA_ID") or "").strip().lstrip("-")
+    if internal.startswith("100"):
+        internal = internal[3:]
+    if internal.isdigit():
+        return f"https://t.me/c/{internal}{suffix}"
+
+    logger.warning(
+        "CINEMA_ID no es un usuario publico: define CINEMA_USERNAME para generar enlaces validos"
+    )
+    return f"https://t.me/{internal}{suffix}"
+
 
 # check if a user is admin
 async def check_administration(message: Message) -> bool:
 
+    if message.from_user is None:
+        return False
+
     user_id = message.from_user.id
 
-    _, user = await get_user(user_id, all_the_users=False)
+    if is_env_admin(user_id):
+        return True
+
+    _, user = await get_user(user_id)
 
     return user is not None and user.is_admin
 
-_CHANNEL_MEMBERS = TTLCache(maxsize=50_000, ttl=300)
+_CHANNEL_MEMBERS = TTLCache(maxsize=50_000, ttl=_CHANNEL_MEMBER_TTL)
 
 
 # raises UserNotParticipant when the user is not in the channel
 async def ensure_channel_member(client: Client, user_id: int) -> None:
     if user_id in _CHANNEL_MEMBERS:
         return
-    await client.get_chat_member(chat_id=os.getenv("CINEMA_ID"), user_id=user_id)
+    await client.get_chat_member(chat_id=cinema_chat_id(), user_id=user_id)
     _CHANNEL_MEMBERS[user_id] = True
 
 
@@ -69,7 +145,7 @@ async def check_user_in_channel(client: Client, message: Message) -> bool:
         await message.reply("Para usar este bot, primero debes unirte a nuestros canales.",
                             reply_markup=InlineKeyboardMarkup(
                                 [
-                                    [InlineKeyboardButton("🎬Cinema Library🎬", url=f"https://t.me/{os.getenv('CINEMA_ID')}")],
+                                    [InlineKeyboardButton("🎬Cinema Library🎬", url=cinema_url())],
                                     # [InlineKeyboardButton(os.getenv("GUEST_NAME"), url=os.getenv("GUEST_LINK"))]
                                 ]
                             ))
@@ -101,46 +177,31 @@ async def forward_messages(client: Client, messages: list[int]) -> list[int]:
 
     return new_ids
 
-import random
-
-random_num = random.randint(1, 99)
-
-def build_season_link(last_message_id: int) -> str:
-    name = f"chn_{last_message_id}_{random_num}"
+def build_season_link(name: str) -> str:
     return f"https://t.me/{os.getenv('SENDER_BOT')}?start={name}"
 
 async def register_movie(messages: list[int]) -> str:
 
     last_id = messages[-1]
 
-    name = f"chn_{last_id}_{random_num}"
-    await insert(Game(name=name, file_ids=messages, movie_genres=[]))
-    return build_season_link(last_id)
-
-def save_to_json(subtitles: list[dict[str, int | str]], user_id: int, output_file: str):
-    try:
-
-        with open(f"./bot/translations/downloads/{user_id}/{output_file}", 'w', encoding='utf-8') as f:
-            json.dump(subtitles, f, ensure_ascii=False, indent=2)
-
-    except Exception:
-        logger.exception("Error guardando el json")
-
-def clear_path(path: str) -> None:
-
-    if os.path.exists(path):
-        files = os.listdir(path)
-
-        if len(files) > 0:
-            for file in files:
-                os.remove(path + file)
+    # El sufijo se genera por pelicula: antes era un global calculado al
+    # importar, asi que todos los enlaces del proceso compartian el mismo.
+    name = f"chn_{last_id}_{random.randint(1, 99)}"
+    await insert(Movie(name=name, file_ids=messages, movie_genres=[]))
+    return build_season_link(name)
 
 def get_clicked_button_text(query: CallbackQuery) -> str | None:
     key = query.data
+    markup = query.message.reply_markup if query.message else None
 
-    for markup in query.message.reply_markup.inline_keyboard:
-        if markup[0].callback_data == key:
-            return markup[0].text
+    if not markup:
+        return None
+
+    for row in markup.inline_keyboard:
+        if row and row[0].callback_data == key:
+            return row[0].text
+
+    return None
 
 async def download_tg_files(client: Client, file_id: str, username: str) -> str | BinaryIO | list[str | BinaryIO] | None:
     os.makedirs("./images_downloaded", exist_ok=True)
@@ -214,7 +275,6 @@ Actúa como un traductor especializado en localización cinematográfica. Tu tar
             max_tokens=150
         )
         
-        print(response)
         return response.choices[0].message.content
     except Exception:
         logger.exception("Error traduciendo titulo")
@@ -294,7 +354,7 @@ async def clean_genres(text: str) -> list[str]:
 async def get_message_info(client: Client, message_ids: list[int]) -> Message | list[Message] | None:
 
     message_info = await client.get_messages(
-                    chat_id=os.getenv("CINEMA_ID"),
+                    chat_id=cinema_chat_id(),
                     message_ids=message_ids
                 )
 
@@ -305,40 +365,6 @@ async def get_profile_info(client: Client, user_id: int) -> User:
     profile_info = await client.get_users(user_id)
 
     return profile_info
-
-async def delete_after_delay(client: Client, chat_id: int, message_id: int, delay: int = 180):
-
-    try:
-        await asyncio.sleep(delay)
-        await client.delete_messages(chat_id, message_id)
-        logger.info("Mensaje %s eliminado del chat %s tras %ss", message_id, chat_id, delay)
-    except Exception:
-        logger.exception("No se pudo eliminar el mensaje %s en el chat %s", message_id, chat_id)
-
-
-async def generate_stream_link(target_message: Message) -> list[list[InlineKeyboardButton]]:
-    file_info = get_file_info(target_message)
-
-    full_hash = pack_file(
-        file_info.file_name,
-        file_info.file_size,
-        file_info.mime_type,
-        file_info.message_id
-    )
-
-    file_hash = get_short_hash(full_hash)
-    stream_link = f"{StreamConfig.URL}stream/{target_message.id}?hash={file_hash}"
-
-
-    # link
-    watch_link = f"{StreamConfig.URL}watch/{target_message.id}?hash={file_hash}"
-
-    buttons = [
-        [InlineKeyboardButton("Ver en navegador", url=watch_link)],
-        [InlineKeyboardButton("Ver en Reproductor", url=stream_link)]
-    ]
-
-    return buttons
 
 async def gen_ids(id1: int, id2: int | None = None) -> list[int]:
 
