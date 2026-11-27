@@ -235,6 +235,8 @@ CHANNEL_MEMBER_CACHE_TTL=
 5. Ejecuta el bot **desde la raíz del repo** (los imports internos usan `bot/` como raíz de `sys.path`, así que `python -m bot` no funciona):
    ```bash
    python bot/
+   # o con uv (mismo resultado, usa el Python del proyecto):
+   uv run bot
    ```
 
 ---
@@ -248,11 +250,14 @@ variables de entorno de mentira definidas en `tests/conftest.py`).
 uv sync --group dev
 uv run pytest -q
 uv run ruff check bot tests
+# sin uv, con las dev-deps instaladas en el venv:
+python -m pytest -q
 ```
 
 Cubren el decorador `ttl_cache`, los modelos SQLModel (sin migrar), los helpers de
 enlaces/admins, los parsers de callbacks y comandos, los tokens HMAC del streaming
-(incluida la caducidad) y los helpers del servidor HTTP (rangos, IP real y rate-limit).
+(incluida la caducidad), los helpers del servidor HTTP (rangos, IP real y rate-limit)
+y la configuración del pool de conexiones.
 
 ---
 
