@@ -6,7 +6,7 @@ Bot de Telegram para la gestión y distribución de contenido multimedia (pelíc
 
 ## 📋 Requisitos previos
 
-- Python 3.10+
+- Python 3.12+ (el proyecto declara `>=3.12`; se desarrolla con 3.13)
 - PostgreSQL (o SQLite, según configuración)
 - Una cuenta de Telegram con API ID y API Hash
 - Tokens/API Keys de los servicios utilizados
@@ -46,6 +46,9 @@ CHANNEL_ID=
 # CHANNEL_ID=
 
 ORDERS_ID=""
+# Usuario publico del canal de cine (sin @). Solo hace falta si CINEMA_ID es
+# un id numerico y quieres que los enlaces t.me/... funcionen.
+CINEMA_USERNAME=""
 CINEMA_ID=""
 GROUP_ID=""
 GUEST_NAME=""
@@ -62,12 +65,16 @@ OPENSUBTITLE_PASSWORD=""
 ##### OTHERS #####
 IMDB_API_URL=""
 TMDB_API_URL=""
+# Bearer token de TMDB (se usa para autenticar las llamadas a TMDB_API_URL)
+TMDB_API_KEY=""
 TMDB_IMAGE_BASE_URL=""
 OWNER_ID=""
 CUP_CARD=""
 CUP_CARD2=""
+# Tarjeta MLC mostrada en el boton "MLC BPA" del flujo de pago
+MLC_CARD=""
 MOBILE=""
-Wallet_BEP=""
+WALLET_BEP=""
 DELETE_MESSAGE_DELAY=
 VIP_PRICE_CUP=
 VIP_PRICE_MLC=
@@ -93,10 +100,30 @@ POSTGRE_DB_URL=""
 # Base de datos de usuarios (PostgreSQL)
 USER_DB=""
 
+# Pool de conexiones de cada engine (hay 3 engines: cine, users, posts).
+# El valor por defecto (5+5) es pequeño a proposito: los planes gratuitos de
+# Postgres limitan las conexiones y un pool grande provocaba
+# "too many connections" con dos instancias o tras un reinicio.
+DB_POOL_SIZE=
+DB_MAX_OVERFLOW=
+DB_POOL_TIMEOUT=
+
 ##### Stream #####
 STREAM_BIN_CHANNEL=
 STREAM_PORT=
 STREAM_URL=""
+# Secreto con el que se firman los tokens de stream (HMAC). Si se deja vacio
+# se genera uno aleatorio por proceso y los enlaces dejan de valer al reiniciar.
+STREAM_SECRET=""
+# Longitud del token de stream en caracteres hex (por defecto 16).
+STREAM_HASH_LENGTH=
+# Caducidad del token de stream en segundos (por defecto 86400 = 24 h).
+# 0 = los enlaces no caducan (compatible con enlaces antiguos).
+STREAM_TOKEN_TTL=
+
+##### MISC #####
+# Segundos que se cachea la pertenencia al canal (por defecto 60).
+CHANNEL_MEMBER_CACHE_TTL=
 ```
 
 ---
@@ -115,14 +142,16 @@ STREAM_URL=""
 ### 🛡️ ADMIN
 | Variable | Descripción |
 |---|---|
-| `ADMINS` | IDs de Telegram de los administradores del bot, separados por coma. |
+| `ADMINS` | IDs de Telegram de los administradores del bot, separados por coma. Se suman a los marcados con `/admin` en la base de datos. |
+| `CHANNEL_MEMBER_CACHE_TTL` | Segundos que se cachea la pertenencia al canal. Por defecto `60`. |
 
 ### 📡 CHANNELS
 | Variable | Descripción |
 |---|---|
 | `CHANNEL_ID` | ID del canal principal donde se publica el contenido. |
 | `ORDERS_ID` | Identificador del canal/grupo de pedidos. |
-| `CINEMA_ID` | Identificador de la biblioteca de cine. |
+| `CINEMA_ID` | Identificador de la biblioteca de cine (usuario publico o ID). |
+| `CINEMA_USERNAME` | Usuario publico del canal de cine, sin `@`. Necesario para generar enlaces `t.me/...` si `CINEMA_ID` es un ID numerico. |
 | `GROUP_ID` | Identificador del grupo de chat. |
 | `GUEST_NAME` | Nombre del usuario invitado. |
 | `GUEST_ID` | ID del usuario invitado. |
@@ -142,11 +171,13 @@ STREAM_URL=""
 |---|---|
 | `IMDB_API_URL` | URL base de la API de IMDb. |
 | `TMDB_API_URL` | URL base de la API de TMDB. |
+| `TMDB_API_KEY` | Token Bearer para autenticar las llamadas a `TMDB_API_URL`. |
 | `TMDB_IMAGE_BASE_URL` | URL base para las imágenes de TMDB. |
 | `OWNER_ID` | ID de Telegram del dueño del bot. |
 | `CUP_CARD` / `CUP_CARD2` | Números de tarjeta CUP para pagos. |
+| `MLC_CARD` | Número de tarjeta MLC para el método de pago "MLC BPA". |
 | `MOBILE` | Número de teléfono de contacto. |
-| `Wallet_BEP` | Dirección de wallet BEP-20 para pagos en cripto. |
+| `WALLET_BEP` | Dirección de wallet BEP-20 para pagos en cripto (se acepta también `Wallet_BEP`, nombre antiguo). |
 | `DELETE_MESSAGE_DELAY` | Tiempo (en segundos) para eliminar mensajes automáticamente. |
 | `VIP_PRICE_CUP` | Precio VIP en CUP. |
 | `VIP_PRICE_MLC` | Precio VIP en MLC. |
@@ -162,6 +193,9 @@ STREAM_URL=""
 | `POSTGRE_CINE_DB` | Cadena de conexión a la base de datos principal de cine. |
 | `POSTGRE_DB_URL` | Cadena de conexión a la base de datos general. |
 | `USER_DB` | Cadena de conexión a la base de datos de usuarios. |
+| `DB_POOL_SIZE` | Conexiones base por engine (por defecto `5`). Se crean 3 engines, así que el máximo por proceso es `3 × (DB_POOL_SIZE + DB_MAX_OVERFLOW)`. |
+| `DB_MAX_OVERFLOW` | Conexiones extra por engine bajo carga (por defecto `5`). |
+| `DB_POOL_TIMEOUT` | Segundos de espera para obtener una conexión del pool (por defecto `30`). |
 
 ### 📺 Stream
 | Variable | Descripción |
@@ -169,6 +203,9 @@ STREAM_URL=""
 | `STREAM_BIN_CHANNEL` | ID del canal binario de streaming. |
 | `STREAM_PORT` | Puerto del servidor de streaming. |
 | `STREAM_URL` | URL/host del servidor de streaming. |
+| `STREAM_SECRET` | Secreto para firmar los tokens de stream. Si falta, se genera uno aleatorio por proceso. |
+| `STREAM_HASH_LENGTH` | Longitud del token de stream (hex). Por defecto `16`. |
+| `STREAM_TOKEN_TTL` | Caducidad del token de stream en segundos. Por defecto `86400` (24 h); `0` desactiva la caducidad. |
 
 ---
 
@@ -188,15 +225,34 @@ STREAM_URL=""
 
 3. Instala las dependencias:
    ```bash
-   pip install -r requirements.txt
+   pip install -r requirements.txt        # solo ejecutar el bot
+   # o, con uv (incluye las dev-deps de pytest/ruff/ty):
+   uv sync --group dev
    ```
 
 4. Crea el archivo `.env` en `bot/core/.env` y completa todas las variables como se indica arriba.
 
-5. Ejecuta el bot:
+5. Ejecuta el bot **desde la raíz del repo** (los imports internos usan `bot/` como raíz de `sys.path`, así que `python -m bot` no funciona):
    ```bash
-   python -m bot
+   python bot/
    ```
+
+---
+
+## 🧪 Tests
+
+Los tests son unitarios: no abren conexiones ni necesitan credenciales reales (usan
+variables de entorno de mentira definidas en `tests/conftest.py`).
+
+```bash
+uv sync --group dev
+uv run pytest -q
+uv run ruff check bot tests
+```
+
+Cubren el decorador `ttl_cache`, los modelos SQLModel (sin migrar), los helpers de
+enlaces/admins, los parsers de callbacks y comandos, los tokens HMAC del streaming
+(incluida la caducidad) y los helpers del servidor HTTP (rangos, IP real y rate-limit).
 
 ---
 
