@@ -72,9 +72,14 @@ all = "ignore"
 
 [dependency-groups]
 dev = [
+    "pytest>=8",
     "ruff>=0.16.10",
     "ty>=0.0.84",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["bot"]
 
 [tool.ruff.lint]
 select = ["RUF", "F", "G", "SIM", "BLE", "TRY"]
