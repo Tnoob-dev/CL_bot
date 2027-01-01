@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime
 
-from db.create_cine_db import Game, Post, Users, cine_engine, posts_engine, users_engine
+from db.create_cine_db import Movie, Post, Users, cine_engine, posts_engine, users_engine
 from sqlalchemy import func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -20,7 +20,7 @@ def _session(engine) -> AsyncSession:
 
 
 # insert movie to db
-async def insert(query: Game) -> dict[str, str] | None:
+async def insert(query: Movie) -> dict[str, str] | None:
     try:
         async with _session(cine_engine) as session:
             session.add(query)
@@ -29,14 +29,16 @@ async def insert(query: Game) -> dict[str, str] | None:
     except Exception:
         logger.exception("Error al annadir a la db")
     else:
+        # get_game cachea tambien los miss (None), asi que hay que invalidar
+        get_game.forget(query.name)
         return {"message": "Pelicula o Serie annadida"}
 
 # get movie from db
-@ttl_cache(maxsize=5_000, ttl=600)
-async def get_game(name: str) -> Game:
+@ttl_cache(maxsize=5_000, ttl=600, cache_none=True)
+async def get_game(name: str) -> Movie | None:
     try:
         async with _session(cine_engine) as session:
-            statement = select(Game).where(Game.name == name)
+            statement = select(Movie).where(Movie.name == name)
             result = (await session.exec(statement)).first()
 
             return result
@@ -48,7 +50,7 @@ async def update_movie_genres(file_id: str, movie_genres: list[str]):
     
     try:
         async with _session(cine_engine) as session:
-            statement = select(Game).where(Game.name == file_id)
+            statement = select(Movie).where(Movie.name == file_id)
             
             result = (await session.exec(statement)).first()
             if result is None:
@@ -78,19 +80,28 @@ async def _get_user_by_id(id: int) -> Users | None:
         return (await session.exec(select(Users).where(Users.id == id))).first()
 
 
-# get user from db
-async def get_user(id: int = 0, all_the_users: bool = False) -> tuple[bool, Users | list[Users] | None]:
+# get one user from db: (existe, usuario | None)
+async def get_user(id: int) -> tuple[bool, Users | None]:
     id = int(id)
     try:
-        if id != 0 and not all_the_users:
-            user = await _get_user_by_id(id)
-            return user is not None, user
-
-        async with _session(users_engine) as session:
-            return True, list((await session.exec(select(Users))).all())
+        user = await _get_user_by_id(id)
     except Exception:
-        logger.exception("Error al obtener desde la db")
+        logger.exception("Error al obtener el usuario %s de la db", id)
         return False, None
+    else:
+        return user is not None, user
+
+
+# get every user from db (para envios masivos / estadisticas)
+async def get_all_users() -> tuple[bool, list[Users]]:
+    try:
+        async with _session(users_engine) as session:
+            users = list((await session.exec(select(Users))).all())
+    except Exception:
+        logger.exception("Error al obtener los usuarios de la db")
+        return False, []
+    else:
+        return True, users
 
 
 async def get_user_counts() -> tuple[int, int]:
@@ -141,7 +152,7 @@ async def get_or_create_user(user: Users) -> Users | None:
 
 
 _RECORD_DOWNLOAD = text(f"""
-    UPDATE {Users.__tablename__}
+    UPDATE "{Users.__tablename__}"
     SET int_downloaded = int_downloaded + 1,
         genre_stats = COALESCE(genre_stats, '{{}}'::jsonb) || COALESCE((
             SELECT jsonb_object_agg(g, COALESCE((genre_stats ->> g)::int, 0) + n)
@@ -162,32 +173,12 @@ async def record_download(id: int, genres: list[str]) -> None:
     except Exception:
         logger.exception("Error al registrar la descarga del usuario %s", id)
 
-# update user translations value, from 10, until 0
-async def update_user_value(id: int) -> None:
-    id = int(id)
-    try:
-        async with _session(users_engine) as session:
-            statement = select(Users).where(Users.id == id)
-            user = (await session.exec(statement)).one()
-
-            user.rest_tries -= 1
-
-            session.add(user)
-            await session.commit()
-            await session.refresh(user)
-        _get_user_by_id.forget(id)
-        logger.info("Al usuario %s le quedan %s intentos", user.username, user.rest_tries)
-
-    except Exception:
-        logger.exception("Error al actualizar al usuario %s", id)
-
-
-
+# update user admin status
 async def update_user_admin(id: int) -> tuple[bool, str]:
 
     id = int(id)
     try:
-        boolean, _ = await get_user(id, all_the_users=False)
+        boolean, _ = await get_user(id)
 
         if not boolean:
             return False, f"Usuario {id} no esta en la db"
@@ -220,7 +211,7 @@ async def update_user_admin(id: int) -> tuple[bool, str]:
 async def update_user_premium(id: int, days: int = 30) -> tuple[bool, str]:
     id = int(id)
     try:
-        boolean, _ = await get_user(id, all_the_users=False)
+        boolean, _ = await get_user(id)
         if not boolean:
             return False, "Usuario no encontrado"
 
@@ -274,7 +265,7 @@ async def is_premium(user: Users) -> bool:
 
 async def is_premium_active(id: int) -> bool:
     id = int(id)
-    found, user = await get_user(id, all_the_users=False)
+    found, user = await get_user(id)
     return found and await is_premium(user)
 
 
@@ -382,18 +373,3 @@ async def delete_post(id: int) -> tuple[bool, str]:
     except Exception:
         logger.exception("Ha ocurrido una excepcion en los posts")
         return (False, "Ocurrió un error al eliminar el post de la base de datos")
-
-async def get_genres_from_post_by_file_ids(file_ids: list[int]):
-    
-    try:
-        async with _session(posts_engine) as session:
-            statement = select(Post).where(Post.file_ids == file_ids)
-            
-            result = (await session.exec(statement)).first()
-            
-            if not result:
-                return None
-            
-            return result
-    except Exception:
-        logger.exception("Ha ocurrido una excepcion en los posts")

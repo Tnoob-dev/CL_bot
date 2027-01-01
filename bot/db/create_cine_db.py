@@ -2,66 +2,69 @@ import logging
 import os
 from functools import cache
 
-from sqlalchemy import Index, make_url, text
-from sqlalchemy.dialects.postgresql import JSONB
+from db.models import Game, Movie, Post, Users
+from sqlalchemy import make_url, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
-from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.schema import CreateIndex, CreateTable
-from sqlmodel import JSON, BigInteger, Column, Field, SQLModel
+from sqlmodel import SQLModel
+
+# Reexport de los modelos: `from db.create_cine_db import Game` es el import
+# historico en el resto del bot.
+__all__ = ["Game", "Movie", "Post", "Users", "create_db", "dispose_engines"]
 
 # Logger
 logger = logging.getLogger(__name__)
 
 
-# Movies database (the name is game cuz this is the same code used in games library first version bot)
-class Game(SQLModel, table=True):
-    id: int | None = Field(default=None, primary_key=True)
-    name: str = Field(default=None, index=True)
-    file_ids: list[int] = Field(sa_column=Column(JSON))
-    movie_genres: list[str] = Field(sa_column=Column(JSON))
+def _pool_config() -> dict[str, int | bool]:
+    """Configuracion del pool de cada engine.
 
-# Users database
-class Users(SQLModel, table=True):
-    id: int | None = Field(sa_type=BigInteger, default=None, primary_key=True)
-    username: str | None = Field(default=None)
-    rest_tries: int = Field(default=5)
-    is_admin: bool = Field(default=False)
-    premium_user: bool = Field(default=False)
-    premium_expires: int | None = Field(default=None)
-    int_downloaded: int = Field(default=0)
-    genre_stats: dict = Field(default_factory=dict, sa_column=Column(MutableDict.as_mutable(JSONB)))
+    Hay TRES engines (cine, users, posts) y el Postgres remoto tiene un limite
+    de conexiones bajo: con pool_size=20 + max_overflow=10 cada proceso podia
+    abrir hasta 90 conexiones y dos instancias (o un reinicio con conexiones
+    aun vivas) agotaban el limite con "too many connections". El bot no
+    necesita mas de unas pocas conexiones simultaneas por base.
+    """
+    return {
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "5")),
+        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+    }
 
-# Posts database to save and show posts when user or admin needs it
-class Post(SQLModel, table=True):
-    __table_args__ = (
-        Index("ix_post_movie_genres", "movie_genres", postgresql_using="gin"),
-    )
 
-    id: int | None = Field(default=None, primary_key=True)
-    movie_name: str = Field(default=None)
-    movie_genres: list[str] = Field(sa_column=Column(JSONB))
-    link: str = Field(default=None)
-    file_ids: list[str] = Field(sa_column=Column(JSON))
-
-# The DB host caps each database at 5 connections
-_POOL = {
-    "pool_size": int(os.getenv("DB_POOL_SIZE", "4")),
-    "max_overflow": 0,
-    "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
-    "pool_pre_ping": True,
-    "pool_recycle": 300,
-}
+_POOL = _pool_config()
 
 
 @cache
-def _engine(url: str) -> AsyncEngine:
+def _engine(env_name: str) -> AsyncEngine:
+    url = os.getenv(env_name)
+
+    if not url:
+        error_message = (
+            f"Falta la variable de entorno {env_name}. "
+            "Definela en bot/core/.env (ver README.md)."
+        )
+        raise RuntimeError(error_message)
+
     return create_async_engine(make_url(url).set(drivername="postgresql+asyncpg"), **_POOL)
 
 
-cine_engine = _engine(os.getenv("POSTGRE_CINE_DB"))
-users_engine = _engine(os.getenv("USER_DB"))
-posts_engine = _engine(os.getenv("POSTGRE_DB_URL"))
+cine_engine = _engine("POSTGRE_CINE_DB")
+users_engine = _engine("USER_DB")
+posts_engine = _engine("POSTGRE_DB_URL")
+
+
+async def dispose_engines() -> None:
+    """Cierra las conexiones a las tres bases (al apagar el bot).
+
+    Sin esto, tras un reinicio las conexiones del proceso anterior siguen
+    contando en el limite del servidor hasta que expiran.
+    """
+    for engine in (cine_engine, users_engine, posts_engine):
+        await engine.dispose()
 
 
 _MIGRATIONS = {
@@ -99,7 +102,7 @@ async def _create(engine: AsyncEngine, model: type[SQLModel], migrations: dict[s
 
 
 async def create_db():
-    await _create(cine_engine, Game)
+    await _create(cine_engine, Movie)
     await _create(users_engine, Users)
     await _create(posts_engine, Post, _MIGRATIONS)
     logger.info("Todas las db han sido creadas")

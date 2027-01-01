@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import os
+import re
 import shutil
 from contextlib import suppress
 from pathlib import Path
@@ -7,7 +9,7 @@ from pathlib import Path
 from commands.Subtitles import srt_state
 from entry.entry import bot
 from pyrogram import Client
-from pyrogram.errors import WebpageMediaEmpty
+from pyrogram.errors import RPCError, WebpageMediaEmpty
 from pyrogram.filters import photo, private
 from pyrogram.types import (
     CallbackQuery,
@@ -19,12 +21,15 @@ from utils.create_paths import create_subtitles_dl_path
 from utils.db_reqs import delete_post, get_user, update_user_premium
 from utils.functions import (
     check_administration,
+    cinema_chat_id,
+    cinema_username,
     create_zip_file,
     get_clicked_button_text,
     translate_synopsis,
     translate_title,
     translate_words,
 )
+from utils.parsing import parse_order_target
 from utils.movie_search import (
     get_info_by_id,
     get_movie_info_by_id_tmdb,
@@ -159,26 +164,41 @@ async def _send_media_message(query: CallbackQuery, template: str, image_url: st
 async def _handle_orders(client: Client, query: CallbackQuery):
     data = query.data
     group_chat = _get_env("GROUP_ID")
-    
-    if data.startswith("order_ready"):
-        if await check_administration(query):
-            msg_id = int(data.split("_")[-1])
-            await client.send_message(group_chat, "Su pedido ha sido completado", reply_to_message_id=msg_id)
-            await query.message.delete()
-        else:
+
+    if data.startswith("order_ready_"):
+        if not await check_administration(query):
             await query.answer("🤨", show_alert=True)
-            
+            return
+
+        try:
+            chat, msg_id = parse_order_target(data, "order_ready_", group_chat)
+            await client.send_message(
+                chat,
+                "Su pedido ha sido completado",
+                reply_to_message_id=msg_id,
+            )
+        except Exception:
+            logger.exception("Error marcando el pedido como listo")
+            await query.answer("No pude responder al pedido original.", show_alert=True)
+            return
+
+        await query.message.delete()
+
     elif data.startswith("order_not_found_"):
         try:
             # order_not_found_<user_id>_<msg_id>; los botones antiguos traen el texto del pedido en lugar del id
             user_id_cb, _, tail = data[len("order_not_found_"):].partition("_")
             user_id_cb = int(user_id_cb)
+            chat_id = query.message.chat.id
             if tail.isdigit():
                 msg_id = int(tail)
                 try:
-                    original = await client.get_messages(query.message.chat.id, msg_id)
-                    pedido = " ".join((original.caption or original.text or "").split()[1:])
-                except Exception:
+                    original = await client.get_messages(chat_id, msg_id)
+                    pedido = " ".join(
+                        (original.caption or original.text or "").split()[1:]
+                    )
+                except (AttributeError, RPCError):
+                    # mensaje borrado o inaccesible: se envia el pedido sin texto
                     pedido = ""
             else:
                 msg_id = query.message.reply_to_message_id or query.message.id
@@ -197,8 +217,8 @@ async def _handle_orders(client: Client, query: CallbackQuery):
                 ),
                 reply_markup=InlineKeyboardMarkup([
                     [
-                        InlineKeyboardButton("🫡 Orden Lista 🫡", callback_data=f"order_ready_{msg_id}"),
-                        InlineKeyboardButton("❌ No encontrado ❌", callback_data=f"order_404_{msg_id}"),
+                        InlineKeyboardButton("🫡 Orden Lista 🫡", callback_data=f"order_ready_{chat_id}_{msg_id}"),
+                        InlineKeyboardButton("❌ No encontrado ❌", callback_data=f"order_404_{chat_id}_{msg_id}"),
                     ]
                 ])
             )
@@ -206,61 +226,116 @@ async def _handle_orders(client: Client, query: CallbackQuery):
         except Exception:
             logger.exception("Error en order_not_found")
             await query.answer("Ocurrió un error al reenviar tu orden.", show_alert=True)
-            
+
     elif data.startswith("order_404_") and await check_administration(query):
-        msg_id = int(data.split("_")[-1])
-        await client.send_message(group_chat, "Lo sentimos, no encontramos su pedido.", reply_to_message_id=msg_id)
+        try:
+            chat, msg_id = parse_order_target(data, "order_404_", group_chat)
+            await client.send_message(
+                chat,
+                "Lo sentimos, no encontramos su pedido.",
+                reply_to_message_id=msg_id,
+            )
+        except Exception:
+            logger.exception("Error marcando el pedido como no encontrado")
+            await query.answer("No pude responder al pedido original.", show_alert=True)
+            return
+
         await query.message.delete()
 
-async def subs_operation(mode: str, query: CallbackQuery, user_id: int | str, file_name: str):
+async def subs_operation(
+    mode: str,
+    client: Client,
+    chat_id: int,
+    query: CallbackQuery,
+    user_id: int | str,
+    file_name: str,
+):
     
     MAIN_PATH = f"./bot/subts/{user_id}"
     try:
-        
+
+        # Cliente de OpenSubtitles de la ultima busqueda de ESTE usuario: antes
+        # era un global y dos usuarios simultaneos podian descargar con la
+        # sesion del otro.
+        sub_client = srt_state.user_clients.get(str(user_id))
+
+        if sub_client is None:
+            await client.send_message(
+                chat_id,
+                "⌛ Tu sesión de subtítulos expiró. Vuelve a buscar con /srt.",
+            )
+            return False
+
+        file_id = query.data.removeprefix("sub_")
+
         if mode == "srt":
-            
-            srt_file_original = download_subs(query.data.split("sub_")[1])
+
+            srt_file_original = await asyncio.to_thread(download_subs, sub_client, file_id)
             if srt_file_original is None:
-                await query.message.reply("❌ No se pudo descargar el subtítulo ahora mismo (límite de descargas alcanzado). Inténtalo más tarde.")
+                await client.send_message(chat_id, "❌ No se pudo descargar el subtítulo ahora mismo (límite de descargas alcanzado). Inténtalo más tarde.")
                 return False
             srt_file_renamed = f"{MAIN_PATH}/{file_name}.srt"
             os.rename(srt_file_original, srt_file_renamed)
             
-            await query.message.reply_document(srt_file_renamed)
+            await client.send_document(chat_id, srt_file_renamed)
             
             os.remove(srt_file_renamed)
         
         if mode == "bsrt":
-            
-            srt_file_original = download_subs(query.data.split("sub_")[1])
+
+            srt_file_original = await asyncio.to_thread(download_subs, sub_client, file_id)
             if srt_file_original is None:
-                await query.message.reply("❌ No se pudo descargar el subtítulo ahora mismo (límite de descargas alcanzado). Inténtalo más tarde.")
+                await client.send_message(chat_id, "❌ No se pudo descargar el subtítulo ahora mismo (límite de descargas alcanzado). Inténtalo más tarde.")
                 return False
             srt_file_renamed = f"{MAIN_PATH}/{file_name}.srt"
             os.rename(srt_file_original, srt_file_renamed)
-            
-        return True
+
     except Exception:
         logger.exception("Error al descargar el subtítulo")
-        await query.message.reply("❌ Ocurrió un error al descargar el subtítulo. Inténtalo de nuevo más tarde.")
+        await client.send_message(
+            chat_id,
+            "❌ Ocurrió un error al descargar el subtítulo. Inténtalo de nuevo más tarde.",
+        )
         return False
+    else:
+        return True
 
 async def _handle_subtitles(client: Client, query: CallbackQuery):
     user_id = query.from_user.id
     user_founded = await get_user(user_id)
-    clibrary = _get_env("CINEMA_ID")
+    clibrary = cinema_username()
+    chat_id = query.message.chat.id
     
     if user_founded[0]:
         create_subtitles_dl_path(user_id)
         
-        file_name = get_clicked_button_text(query).replace('🔡', '')
-        
-        if query.message.reply_markup.inline_keyboard[-1][-1].callback_data != "end_bulk":
+        clicked = get_clicked_button_text(query)
+
+        if not clicked:
+            await query.answer("No pude identificar el subtítulo seleccionado.", show_alert=True)
+            return
+
+        # El nombre viene de la API de OpenSubtitles: se limpia para que no
+        # pueda escapar de ./bot/subts/<user_id>/ al construir la ruta.
+        file_name = re.sub(r'[\\/:*?"<>|]', "_", clicked.replace("🔡", "")).strip()
+        file_name = file_name or "subtitulo"
+
+        if srt_state.user_clients.get(str(user_id)) is None:
+            await query.answer("Tu sesión de subtítulos expiró. Vuelve a buscar con /srt.", show_alert=True)
+            return
+
+        markup = query.message.reply_markup
+        rows = markup.inline_keyboard if markup else []
+        is_bulk = bool(rows) and bool(rows[-1]) and rows[-1][-1].callback_data == "end_bulk"
+
+        if not is_bulk:
             await query.message.delete()
-        
-            m = await query.message.reply(f"🔽 Descargando __{file_name}__.srt 😏🔽")
+            
+            m = await client.send_message(chat_id, f"🔽 Descargando __{file_name}__.srt 😏🔽")
             ok = await subs_operation(
                 mode="srt",
+                client=client,
+                chat_id=chat_id,
                 query=query,
                 user_id=user_id,
                 file_name=file_name
@@ -270,13 +345,16 @@ async def _handle_subtitles(client: Client, query: CallbackQuery):
                 return
             await m.edit(
                         f"**🔼 Subtítulo enviado, asegúrese de que sea el correcto ✅.\n"
-                        f"Gracias por usar nuestro bot. 🦾🤖\nSiga disfrutando de @{clibrary} 🎟**"
+                        f"Gracias por usar nuestro bot. 🦾🤖\nSiga disfrutando de "
+                        f"{'@' + clibrary if clibrary else 'nuestro canal'} 🎟**"
                     )
         
         else:
-            m = await query.message.reply(f"🔽 Descargando __{file_name}__.srt 😏🔽")
+            m = await client.send_message(chat_id, f"🔽 Descargando __{file_name}__.srt 😏🔽")
             ok = await subs_operation(
                 mode="bsrt",
+                client=client,
+                chat_id=chat_id,
                 query=query,
                 user_id=user_id,
                 file_name=file_name
@@ -291,56 +369,82 @@ async def _handle_subtitles(client: Client, query: CallbackQuery):
 
 async def _handle_end_bulk(client: Client, query: CallbackQuery):
     
+    chat_id = query.message.chat.id
     
     await query.message.delete()
     
     user_id = query.from_user.id
     subs_dir = f"./bot/subts/{user_id}/"
-    await query.message.delete()
     if not os.path.isdir(subs_dir) or not os.listdir(subs_dir):
-        await query.message.reply("📁 Tu carpeta de subtítulos está vacía (alguna descarga pudo fallar). Inténtalo más tarde.")
+        await client.send_message(chat_id, "📁 Tu carpeta de subtítulos está vacía (alguna descarga pudo fallar). Inténtalo más tarde.")
         return
     
     zip_path = await create_zip_file(
-        filename=user_id,
+        filename=str(user_id),
         dir=subs_dir
     )
     
-    await query.message.reply_document(zip_path)
-    
-    shutil.rmtree(subs_dir)
-    os.remove(zip_path)
+    try:
+        await client.send_document(chat_id, zip_path)
+    finally:
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+
+    # Solo se borra la carpeta si el ZIP se envio: si falla, el usuario
+    # conserva sus subtitulos para reintentar.
+    shutil.rmtree(subs_dir, ignore_errors=True)
 
 async def _handle_subtitles_languages(client: Client, query: CallbackQuery):
     
     data = query.data.split("_")
     mode = data[0]
     lang = data[-1]
+    user_id = query.from_user.id
+    chat_id = query.message.chat.id
     
     await query.message.delete()
     
-    user_query = srt_state.user_srt[str(query.from_user.id)]
-    
-    result = subs(user_query, lang=lang)
+    user_query = srt_state.user_srt.get(str(user_id))
+
+    if not user_query:
+        await client.send_message(chat_id, "Vuelve a iniciar la búsqueda con /srt <nombre>.")
+        return
+
+    result = await subs(user_query, lang=lang)
+
+    if result is None:
+        await client.send_message(
+            chat_id,
+            "No se ha encontrado nada, asegurese de que haya escrito bien el nombre.",
+        )
+        return
+
+    subtitles, os_client = result
+
+    if not subtitles:
+        await client.send_message(
+            chat_id,
+            "No se ha encontrado nada, asegurese de que haya escrito bien el nombre.",
+        )
+        return
+
+    # La descarga posterior usa el cliente de la sesion de este usuario.
+    srt_state.set_client(user_id, os_client)
     
     keyboard = [
         [
             InlineKeyboardButton(text=f"🔡{sub.file_name}🔡", callback_data=f"sub_{sub.file_id}")] 
-            for sub in result
+            for sub in subtitles
         ]
     
     if mode == "bsrt":
         keyboard.extend([[InlineKeyboardButton(text="Finalizar❌", callback_data="end_bulk")]])
     
-    if result is not None and len(result) > 0:
-        await query.message.reply(
-            f"🔥Resultados de la busqueda ||{user_query}||🔎:",
-            reply_markup=InlineKeyboardMarkup(keyboard),
-        )
-    else:
-        await query.message.reply(
-            "No se ha encontrado nada, asegurese de que haya escrito bien el nombre."
-        )
+    await client.send_message(
+        chat_id,
+        f"🔥Resultados de la busqueda ||{user_query}||🔎:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
 
 async def _handle_media_info(client: Client, query: CallbackQuery):
     data = query.data.split("_")
@@ -368,7 +472,7 @@ async def _handle_remove_post(client: Client, query: CallbackQuery):
         return
         
     post_id = query.data.split("_")[-1]
-    clibrary = _get_env("CINEMA_ID")
+    clibrary = cinema_chat_id()
     try:
         await delete_post(post_id)
         await query.message.edit("Post eliminado del canal y BD")
@@ -389,6 +493,7 @@ async def _handle_close_search(client: Client, query: CallbackQuery):
 async def _handle_payments(client: Client, query: CallbackQuery):
     data = query.data
     user_id = query.from_user.id
+    chat_id = query.message.chat.id
     
     pay_methods = {
         "metro": {"card": _get_env("CUP_CARD"), "extra": f"💳 Tarjeta: <code>{_get_env('CUP_CARD')}</code>\n📱 Confirmar: <code>{_get_env('MOBILE')}</code>"},
@@ -422,7 +527,7 @@ async def _handle_payments(client: Client, query: CallbackQuery):
             [InlineKeyboardButton("💵 PayPal/QvaPay", callback_data="pay_edit_paypal")],
         ]
         await query.message.delete()
-        await query.message.reply(text=text, reply_markup=InlineKeyboardMarkup(buttons))
+        await client.send_message(chat_id, text=text, reply_markup=InlineKeyboardMarkup(buttons))
         
     elif data.startswith("pay_edit_"):
         method = data.replace("pay_edit_", "")
@@ -431,14 +536,16 @@ async def _handle_payments(client: Client, query: CallbackQuery):
             await query.message.edit(text=base_text + pay_methods[method]["extra"], reply_markup=confirm_markup)
         elif method == "enzona":
             await query.message.delete()
-            await query.message.reply_photo(
+            await client.send_photo(
+                chat_id,
                 photo=Path.cwd() / "assets" / "enzona_pic.jpg",
                 caption="No debe recortar la foto, envíe con fecha y hora presentes.\n\nPresione en Confirmar ✅ para enviar su evidencia.",
                 reply_markup=confirm_markup
             )
         elif method == "paypal":
             await query.message.delete()
-            await query.message.reply_photo(
+            await client.send_photo(
+                chat_id,
                 photo=Path.cwd() / "assets" / "qvapay_pic.png",
                 caption="No debe recortar la foto, envíe con fecha y hora presentes.\n\nPresione en Confirmar ✅ para enviar su evidencia.",
                 reply_markup=InlineKeyboardMarkup([
@@ -449,7 +556,8 @@ async def _handle_payments(client: Client, query: CallbackQuery):
             
     elif data == "confirm_pay":
         await query.message.delete()
-        await query.message.reply(
+        await client.send_message(
+            chat_id,
             text="📸 *Envíe su captura de pago ahora.*\n\nUna vez enviada la imagen, presione el botón de abajo para finalizar:",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Confirmar ✅", callback_data="send_pay_admin")]])
         )
@@ -467,7 +575,7 @@ async def _handle_payments(client: Client, query: CallbackQuery):
                 ]
             ]
             await client.send_photo(
-                chat_id=int(_get_env("PAY_GROUP")),
+                chat_id=_get_env("PAY_GROUP"),
                 photo=photo_id,
                 caption=caption,
                 reply_markup=InlineKeyboardMarkup(buttons)

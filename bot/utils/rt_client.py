@@ -77,8 +77,11 @@ async def find_scorecard(soup: BeautifulSoup) -> dict[str, dict] | None:
     )
     
     if not rt_critics_percentage:
-        rt_critics_percentage.find_next("rt-text", {"slot": "critics-score"})
-    
+        rt_critics_percentage = media_scorecard.find_next("rt-text", {"slot": "critics-score"})
+
+    if not rt_critics_percentage:
+        logger.error("No se encontro el porcentaje de la critica")
+        return {}
     
     rt_critics_reviews = media_scorecard.select_one(
         "rt-link[slot='critics-reviews']"
@@ -86,9 +89,14 @@ async def find_scorecard(soup: BeautifulSoup) -> dict[str, dict] | None:
     
     if not rt_critics_reviews:
         rt_critics_reviews = media_scorecard.find_next("rt-link", attrs={"slot": "critics-reviews"})
-    
+
+    if not rt_critics_reviews:
+        logger.error("No se encontro el numero de reviews de la critica")
+        return {}
+
     rt_critics_reviews_count = rt_critics_reviews.text.replace("Reviews", "").strip().replace(",", "")
-    rt_critics_reviews_link = f"{URL}{rt_critics_reviews.get('href')}"
+    critics_href = rt_critics_reviews.get("href")
+    rt_critics_reviews_link = f"{URL}{critics_href}" if critics_href else URL
     
     score_info["tomatoes"] = {"percentage": rt_critics_percentage.text.strip(), "reviews": rt_critics_reviews_count, "reviews_link": rt_critics_reviews_link}
     
@@ -98,6 +106,10 @@ async def find_scorecard(soup: BeautifulSoup) -> dict[str, dict] | None:
     
     if not rt_auience_percentage:
         rt_auience_percentage = media_scorecard.find_next("rt-text", {"slot": "audience-score"})
+
+    if not rt_auience_percentage:
+        logger.error("No se encontro el porcentaje de la audiencia")
+        return score_info
         
     rt_audience_reviews = media_scorecard.select_one(
         "rt-link[slot='audience-reviews']"
@@ -105,9 +117,14 @@ async def find_scorecard(soup: BeautifulSoup) -> dict[str, dict] | None:
     
     if not rt_audience_reviews:
         rt_audience_reviews = media_scorecard.find_next("rt-link", {"slot": "audience-reviews"})
+
+    if not rt_audience_reviews:
+        logger.error("No se encontro el numero de reviews de la audiencia")
+        return score_info
     
     rt_audience_reviews_count = rt_audience_reviews.text.replace("+ Verified Ratings", "").replace("+ Ratings", "").strip().replace(",", "")
-    rt_audience_reviews_link = f"{URL}{rt_audience_reviews.get("href")}"
+    audience_href = rt_audience_reviews.get("href")
+    rt_audience_reviews_link = f"{URL}{audience_href}" if audience_href else URL
     
     score_info["audience"] = {"percentage": rt_auience_percentage.text.strip(), "reviews": rt_audience_reviews_count, "reviews_link": rt_audience_reviews_link}
         

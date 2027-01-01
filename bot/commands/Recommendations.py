@@ -1,4 +1,3 @@
-import os
 import random
 
 from entry.entry import bot
@@ -6,24 +5,35 @@ from pyrogram.client import Client
 from pyrogram.filters import command, private
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from utils.db_reqs import get_posts_by_genre, get_user
-from utils.functions import create_telegraph_page
+from utils.functions import cinema_url, create_telegraph_page
 
 
 @bot.on_message(command("recommend", prefixes=["/"]) & private)
 async def recommend(client: Client, message: Message):
     
-    user = await get_user(
-        id=message.from_user.id,
-        all_the_users=False
-    )
+    if message.from_user is None:
+        return
+
+    found, user = await get_user(id=message.from_user.id)
+
+    if not found or user is None:
+        await message.reply("No estás registrado en la base de datos todavía. Envía /start y vuelve a intentarlo.")
+        return
     
-    user_genres = user[1].genre_stats
+    user_genres = user.genre_stats or {}
     sorted_genres = sorted(user_genres.items(), key=lambda item: item[1], reverse=True)
     
     if len(sorted_genres) > 0:
         fav_genre = sorted_genres[0][0]
         
-        posts = await get_posts_by_genre(fav_genre)
+        posts = [post for post in (await get_posts_by_genre(fav_genre) or []) if post is not None]
+
+        if not posts:
+            await message.reply(
+                f"Todavía no tengo posts del género **{fav_genre}** para recomendarte 🙈"
+            )
+            return
+
         random.shuffle(posts)
         
         html = f"<h3>✨100 Posts sugeridos para ti segun tu género favorito ({fav_genre})🤟</h3><br><br>"
@@ -31,12 +41,12 @@ async def recommend(client: Client, message: Message):
         for post in posts[:100]:
             html += f"<a href='{post.link}'>🇺🇸{post.movie_name}🇲🇽</a><br>"
         
-        html += f"<br><h3>🦾Gracias por ser parte de <a href='https://t.me/{os.getenv('CINEMA_ID')}'>Cinema Library</a>🍿</h3>"
+        html += f"<br><h3>🦾Gracias por ser parte de <a href='{cinema_url()}'>Cinema Library</a>🍿</h3>"
         
         post4user = [[InlineKeyboardButton(text=f"🇺🇸{post.movie_name}🇲🇽", url=post.link)] for post in posts[:10]]
         
         tgp_page = await create_telegraph_page(
-            short_name=message.from_user.id,
+            short_name=str(message.from_user.id),
             content=html
         )
         

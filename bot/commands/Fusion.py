@@ -1,12 +1,11 @@
 import logging
-import os
 
 from entry.entry import bot
 from pyrogram.client import Client
 from pyrogram.filters import command, private
 from pyrogram.types import InlineKeyboardMarkup, Message
 from utils.db_reqs import delete_post
-from utils.functions import check_administration, get_message_info
+from utils.functions import check_administration, cinema_chat_id, get_message_info
 
 # Logger
 logger = logging.getLogger(__name__)
@@ -25,9 +24,11 @@ async def fusion_posts(client: Client, message: Message):
             await message.reply("Los IDs deben ser numeros validos")
             return
 
-        chat_id = os.getenv("CINEMA_ID")
-        assert chat_id
-
+        try:
+            chat_id = cinema_chat_id()
+        except RuntimeError as error:
+            await message.reply(str(error))
+            return
 
         message_info = await get_message_info(client, [post1_id, post2_id])
 
@@ -45,8 +46,9 @@ async def fusion_posts(client: Client, message: Message):
 
         combined_keyboard = []
 
-        assert isinstance(post1_info.reply_markup, InlineKeyboardMarkup)
-        assert isinstance(post2_info.reply_markup, InlineKeyboardMarkup)
+        if not isinstance(post1_info.reply_markup, InlineKeyboardMarkup) or not isinstance(post2_info.reply_markup, InlineKeyboardMarkup):
+            await message.reply("Alguno de los posts no tiene botonera para fusionar")
+            return
 
         combined_keyboard.extend(post1_info.reply_markup.inline_keyboard)
         combined_keyboard.extend(post2_info.reply_markup.inline_keyboard)

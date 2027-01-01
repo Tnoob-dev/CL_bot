@@ -8,7 +8,7 @@ from aiohttp import web
 from aiohttp.http_exceptions import BadStatusLine
 
 from .config import StreamConfig
-from .file_properties import get_short_hash, pack_file
+from .file_properties import verify_token
 from .streamer import PyrogramStreamer
 from .web.html import create_html
 
@@ -28,13 +28,23 @@ def init_streamer(client):
 
 
 def _get_requester_ip(request: web.Request) -> str:
-    try:
-        return request.headers["X-Forwarded-For"].split(", ")[0]
-    except KeyError:
-        peername = request.transport.get_extra_info("peername")
-        if peername is not None:
-            return peername[0]
-        return "unknown"
+    # Detras del tunel de Cloudflare la conexion viene de 127.0.0.1, asi que
+    # peername no sirve. CF-Connecting-IP lo pone el edge y no el cliente; si
+    # no existe se usa la ULTIMA entrada de X-Forwarded-For (la anade el proxy
+    # mas cercano), nunca la primera, que la puede escribir el cliente.
+    cf_ip = request.headers.get("CF-Connecting-IP")
+    if cf_ip:
+        return cf_ip.strip()
+
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[-1].strip()
+
+    peername = request.transport.get_extra_info("peername") if request.transport else None
+    if peername is not None:
+        return peername[0]
+
+    return "unknown"
 
 
 def _allow_request(ip: str) -> bool:
@@ -101,44 +111,20 @@ async def watch_handler(request: web.Request):
     try:
         message_id = int(request.match_info["messageID"])
         secure_hash = request.rel_url.query.get("hash")
+        expires_at = _parse_exp(request.rel_url.query.get("exp"))
 
         file_info = await _streamer.get_file_properties(message_id)
         if not file_info:
             return web.Response(status=404, text="Archivo no encontrado")
 
-        # Verificaciones antes del hash
-        logger.info(
-            "Nombre del archivo a stremear antes de crear hash: %s", str(file_info.file_name)
-        )
-        logger.info(
-            "Tamanho del archivo a stremear antes de crear hash: %s", str(file_info.file_size)
-        )
-        logger.info(
-            "MimeType del archivo a stremear antes de crear hash: %s", str(file_info.mime_type)
-        )
-        logger.info(
-            "Message ID del archivo a stremear antes de crear hash: %s", str(file_info.message_id)
-        )
-
-        # Verificar hash
-        full_hash = pack_file(
-            file_info.file_name,
-            file_info.file_size,
-            file_info.mime_type,
-            file_info.message_id,
-        )
-
-        logger.info("Full hash: %s", full_hash)
-        logger.info("Short Hash: %s", get_short_hash(full_hash))
-        logger.info("Secure hash: %s", secure_hash)
-
-        if get_short_hash(full_hash) != secure_hash:
-            # patch por si todo explota
-            # secure_hash = get_short_hash(full_hash)
-
+        # Nunca loguear el hash: es el token que autoriza el stream.
+        if not verify_token(file_info, secure_hash, expires_at):
             return web.HTTPForbidden(text="Hash inválido")
 
         stream_url = f"{StreamConfig.URL}stream/{message_id}?hash={secure_hash}"
+        if expires_at is not None:
+            stream_url += f"&exp={expires_at}"
+
         html = create_html(file_info, stream_url)
 
         return web.Response(text=html, content_type="text/html")
@@ -148,14 +134,26 @@ async def watch_handler(request: web.Request):
         return web.Response(status=500, text="Error interno")
 
 
+def _parse_exp(raw: str | None) -> int | None:
+    """Convierte el parametro `exp` de la URL en epoch, o None si no es valido."""
+    if raw is None:
+        return None
+
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 @routes.get(r"/stream/{messageID:\d+}", allow_head=True)
 async def stream_handler(request: web.Request):
     try:
         message_id = int(request.match_info["messageID"])
         secure_hash = request.rel_url.query.get("hash")
+        expires_at = _parse_exp(request.rel_url.query.get("exp"))
         logger.info("--- Recibida petición HTTP para /stream/%s ---", message_id)
 
-        return await media_streamer(request, message_id, secure_hash)
+        return await media_streamer(request, message_id, secure_hash, expires_at)
 
     except (
         AttributeError,
@@ -171,7 +169,12 @@ async def stream_handler(request: web.Request):
         raise web.HTTPInternalServerError(text="Error interno del servidor")
 
 
-async def media_streamer(request: web.Request, message_id: int, secure_hash: str):
+async def media_streamer(
+    request: web.Request,
+    message_id: int,
+    secure_hash: str | None,
+    expires_at: int | None = None,
+):
     """Maneja el streaming de un archivo con soporte de Range requests."""
     head: bool = request.method == "HEAD"
     ip = _get_requester_ip(request)
@@ -192,14 +195,8 @@ async def media_streamer(request: web.Request, message_id: int, secure_hash: str
     if not file_info:
         return web.Response(status=404, text="Archivo no encontrado")
 
-    # Verificar hash
-    full_hash = pack_file(
-        file_info.file_name,
-        file_info.file_size,
-        file_info.mime_type,
-        file_info.message_id,
-    )
-    if get_short_hash(full_hash) != secure_hash:
+    # Verificar hash y caducidad
+    if not verify_token(file_info, secure_hash, expires_at):
         logger.debug("Hash inválido para message_id %s", message_id)
         return web.HTTPForbidden(text="Hash inválido")
 
@@ -228,13 +225,14 @@ async def media_streamer(request: web.Request, message_id: int, secure_hash: str
     until_bytes = min(until_bytes, file_size - 1)
     req_length = until_bytes - from_bytes + 1
 
+    counted = False
+    body = None
+
     if not head:
         if not _allow_request(ip):
             return web.Response(status=429)
         _ongoing_requests[ip] += 1
-        body = _streamer.download(file_info, file_size, from_bytes, until_bytes)
-    else:
-        body = None
+        counted = True
 
     mime_type = file_info.mime_type
     file_name = file_info.file_name
@@ -276,16 +274,23 @@ async def media_streamer(request: web.Request, message_id: int, secure_hash: str
         headers=headers,
     )
 
-    await response.prepare(request)
-
     try:
+        if counted:
+            body = _streamer.download(file_info, file_size, from_bytes, until_bytes)
+        await response.prepare(request)
         if body:
             async for chunk in body:
                 await response.write(chunk)
     except (ConnectionResetError, ConnectionAbortedError, ConnectionError):
         logger.info("Conexión cerrada por el cliente: %s", ip)
     finally:
-        _ongoing_requests[ip] -= 1
+        # Solo se decrementa lo que se incremento (HEAD no cuenta) y siempre,
+        # incluso si prepare() falla: si no, el contador queda alto para
+        # siempre y la IP recibe 429 permanente.
+        if counted:
+            _ongoing_requests[ip] -= 1
+            if _ongoing_requests[ip] <= 0:
+                _ongoing_requests.pop(ip, None)
 
     return response
 

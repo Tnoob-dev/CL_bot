@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Instalar dependencias (runtime + dev)
+        run: uv sync --frozen --group dev
+
+      - name: Lint
+        run: uv run ruff check bot tests
+
+      - name: Tests
+        run: uv run pytest -q

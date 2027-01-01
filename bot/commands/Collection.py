@@ -34,15 +34,18 @@ async def massive_collection(client: Client, message: Message):
         await message.reply("No tiene permisos para utilizar este comando")
         return
 
-    if message.from_user is not None:
-        user_id = message.from_user.id
+    if message.from_user is None:
+        return
+
+    user_id = message.from_user.id
 
     if str(user_id) not in state:
         init_user_state(user_id, massive_mode=True)
 
     await message.reply(
         "Modo masivo activado con las siguientes caracteristicas:\n\n"
-        "```OwO\nModo collecion: activado\nSi lees esto eres gay```"
+        "```OwO\nModo coleccion: activado\nEnvia los archivos y luego /end; "
+        "repite para cada temporada y termina con /end_massive```"
     )
 
 
@@ -53,8 +56,10 @@ async def end_massive(client: Client, message: Message):
         await message.reply("No tiene permisos para utilizar este comando")
         return
 
-    if message.from_user is not None:
-        user_id = message.from_user.id
+    if message.from_user is None:
+        return
+
+    user_id = message.from_user.id
 
     user_state = get_user_state(user_id)
 
@@ -83,8 +88,10 @@ async def end_collection(client: Client, message: Message):
             await message.reply("No tiene permisos para utilizar este comando")
             return
 
-        if message.from_user is not None:
-            user_id = message.from_user.id
+        if message.from_user is None:
+            return
+
+        user_id = message.from_user.id
 
         user_state = get_user_state(user_id)
 
